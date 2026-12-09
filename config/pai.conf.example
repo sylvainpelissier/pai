@@ -91,6 +91,10 @@ import logging
 # MG6250_SESSION_FILE = None      # Optional writable file to resume a busy MG6250 session after an interrupted connection.
 #                                 # Contains the session key; PAI creates it with owner-only permissions.
 #                                 # Kept after logout because sending the frame does not confirm delivery.
+# MG6250_LISTEN_MODE = False      # Follow the panel's live events (section [2008] option 6 on, option 5 off) and
+#                                 # log in only to read the status when one arrives, for commands, and every
+#                                 # MG6250_RESYNC_INTERVAL, instead of keeping a session open.
+# MG6250_RESYNC_INTERVAL = 900    # Listen mode: seconds between status reads when no live event arrives.
 #
 # PUSH_UPDATE_WITHOUT_CHANGE = False      # Always notify interfaces of all changes
 #

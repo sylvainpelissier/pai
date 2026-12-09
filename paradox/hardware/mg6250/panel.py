@@ -11,6 +11,8 @@ synchronization. Other controls are not implemented.
 
 import asyncio
 import collections
+import contextlib
+import copy
 import datetime
 import json
 import logging
@@ -71,6 +73,7 @@ logger = logging.getLogger("PAI").getChild(__name__)
 CMD_IDENTIFY = 0x00  # panel info, then a list that may be supported commands
 CMD_LOGIN = 0x01  # login with the PW_BLOCK credential (cleartext)
 CMD_DATA = 0x24  # AES-encrypted record protocol (post-login)
+CMD_LIVE_EVENT = 0x21  # cleartext live events, sent unasked ([2008] option 6)
 
 # Session id at the start of the body.
 SESSION_IDENTIFY = (0x01, 0x02)
@@ -404,6 +407,17 @@ LOG_ANY = 0xFFFFFFFF
 LOG_EVENT_LEN = 36
 LOG_HEADER_LEN = 19
 LOG_INITIAL_RETRY = 60
+
+# Live events (cmd 0x21), cleartext, sent by the panel whether a session is open
+# or not. Records of 37 bytes: an event log record with one more byte (01) after
+# the number. Logged events carry their event log number; a live zone change has
+# number ffffffff, major 00 and the zone number in the minor, whether the zone
+# opened or closed (the label in it is the next zone's).
+LIVE_RECORD_LEN = 37
+LIVE_ZONE_CHANGE = 0xFFFFFFFF
+LIVE_DEBOUNCE = 0.5  # s: one status read for a burst of live events
+# Listen mode: log out once no request was sent for this long (s).
+LISTEN_IDLE_LOGOUT = 3
 LogEvent = Struct(
     "number" / Int32ul,
     "_unknown0" / Bytes(1),
@@ -450,6 +464,32 @@ def parse_log_records(data: bytes) -> typing.List[Container]:
             raise StatusRequestException("MG6250: truncated event log record") from e
         i += length
     return records
+
+
+LiveRecord = Struct(
+    "number" / Int32ul,
+    "_unknown0" / Bytes(2),
+    "major" / Int8ub,
+    "minor" / Int8ub,
+    "area" / Int8ub,
+    "date" / Bytes(6),
+    "_unknown1" / Bytes(5),
+    "label_type" / Int8ub,
+    "label" / Bytes(16),
+)
+
+
+def parse_live_records(message) -> typing.List[Container]:
+    """Records of a live event frame. The frame parser takes the first byte of
+    the first record for the session id."""
+    fields = message.fields.value
+    body = bytes([fields.session_id]) + bytes(fields.payload)
+    if len(body) % LIVE_RECORD_LEN:
+        raise ValueError(f"MG6250: live event frame of {len(body)} bytes")
+    return [
+        LiveRecord.parse(body[i : i + LIVE_RECORD_LEN])
+        for i in range(0, len(body), LIVE_RECORD_LEN)
+    ]
 
 
 def build_write_record(
@@ -611,6 +651,25 @@ class PanelAckHandler(Handler):
         self.panel.answer_repeated_reply(data)
 
 
+class LiveEventHandler(Handler):
+    """Takes the live event frames the panel sends on its own."""
+
+    NAME = "MG6250 live events"
+
+    def __init__(self, panel):
+        super().__init__(name=self.NAME)
+        self.panel = panel
+
+    def can_handle(self, data) -> bool:
+        try:
+            return data.fields.value.command == CMD_LIVE_EVENT
+        except AttributeError:
+            return False
+
+    async def __call__(self, data):
+        self.panel.handle_live_event(data)
+
+
 class Panel(PanelBase):
     event_map = event_map
     property_map = property_map
@@ -653,6 +712,13 @@ class Panel(PanelBase):
         self._zone_status = None
         self._partition_status = None
         self.panel_serial = None  # 4 bytes from identify, sent with each action
+        # Listen mode (cfg.MG6250_LISTEN_MODE): sessions are opened on demand.
+        self._on_demand = False  # may log in again: set at login, off at close
+        self._logout_task = None  # idle logout, restarted by each request
+        self._last_status = None  # (status, time.monotonic()) of the last read
+        self._status_due = False  # a live event asked for a status read
+        self._next_resync = 0.0  # time.monotonic() of the next periodic read
+        self._refresh_handle = None  # debounce of the live event refresh
 
     def build_data_frame(self, payload: bytes) -> bytes:
         """A 0x24 frame tagged with the session id the login reply assigned."""
@@ -763,7 +829,7 @@ class Panel(PanelBase):
 
         Each fragment is padded on its own, so parse them separately.
         """
-        async with self._get_transaction_lock():
+        async with self._locked():
             if on_write is not None:
                 return await self._transact_locked(service, data, on_write=on_write)
             return await self._transact_locked(service, data)
@@ -773,13 +839,29 @@ class Panel(PanelBase):
             self._transaction_lock = asyncio.Lock()
         return self._transaction_lock
 
+    @contextlib.asynccontextmanager
+    async def _locked(self):
+        """The transaction lock; in listen mode, the idle logout restarts when
+        it is released."""
+        async with self._get_transaction_lock():
+            try:
+                yield
+            finally:
+                self._schedule_idle_logout()
+
+    @staticmethod
+    def _listen_mode() -> bool:
+        return bool(cfg.MG6250_LISTEN_MODE)
+
     async def _transact_locked(
         self, service: int, data: bytes, *, on_write=None
     ) -> typing.List[bytes]:
         """Exchange one request while the caller holds the transaction lock."""
         if self.session is None:
-            # e.g. an MQTT command arriving while PAI reconnects
-            raise StatusRequestException("MG6250: not logged in")
+            if not (self._listen_mode() and self._on_demand):
+                # e.g. an MQTT command arriving while PAI reconnects
+                raise StatusRequestException("MG6250: not logged in")
+            await self._login_on_demand()
         # A 16-bit counter, as BabyWare's: 255 is followed by 256 (00 01).
         # Going back to 0 (or skipping to 1) makes the panel ignore every
         # request after the 255th. What follows 65535 is not captured.
@@ -816,7 +898,7 @@ class Panel(PanelBase):
         self, requests: typing.Iterable[typing.Tuple[int, int, typing.Iterable[int]]]
     ) -> typing.Dict[typing.Tuple[int, int], dict]:
         """Read (obj, index, fields) -> {(obj, index): {field: value}}."""
-        async with self._get_transaction_lock():
+        async with self._locked():
             return await self._read_records_locked(requests)
 
     async def _read_records_locked(self, requests):
@@ -850,6 +932,10 @@ class Panel(PanelBase):
         `password` must be set to the PC password. The username is read
         from cfg.MG6250_USERNAME (default "admin").
         """
+        return await self._login(password, locked=False)
+
+    async def _login(self, password, *, locked: bool) -> bool:
+        """Log in; `locked` when the caller holds the transaction lock."""
         username = cfg.MG6250_USERNAME
         pw_block = build_pw_block(password)
 
@@ -884,7 +970,7 @@ class Panel(PanelBase):
             # The panel keeps the last session (PAI, BabyWare) open until it
             # times out. Through a serial bridge it never sees PAI go away, so
             # that session may be ours: try it, else the main loop retries.
-            if await self._resume_session():
+            if await self._resume_session(locked=locked):
                 return True
             logger.warning("MG6250 login: panel busy, will retry")
             return False
@@ -901,8 +987,10 @@ class Panel(PanelBase):
             logger.error("MG6250 login reply did not decrypt")
             return False
         self.session_key = self.session.session_key
+        self._tid = 0  # a new session counts its requests from 1, as BabyWare
         self._register_ack_handler()
         self._log_enabled = True
+        self._on_demand = True
         logger.info(
             "MG6250 session: selector 0x%02x mode 0x%02x user %r",
             self.session.selector,
@@ -923,16 +1011,108 @@ class Panel(PanelBase):
         )
 
     def on_close_connection_sent(self):
+        # PAI is closing the connection: no login on demand any more.
+        self._on_demand = False
+        self._cancel_idle_logout()
         # The write only queued logout; retain the saved key if it never arrives.
         if self.session is None:
             return
         self.session = self.session_key = None
         self._log_enabled = False
 
+    async def _login_on_demand(self):
+        """Listen mode: log in for a request; the caller holds the lock."""
+        logger.debug("MG6250 listen mode: logging in")
+        if not await self._login(cfg.PASSWORD, locked=True):
+            raise StatusRequestException("MG6250: login refused (panel busy?)")
+
+    def _schedule_idle_logout(self):
+        """Listen mode: log out once no request was sent for a while."""
+        if not self._listen_mode() or self.session is None:
+            return
+        self._cancel_idle_logout()
+        self._logout_task = asyncio.ensure_future(self._idle_logout())
+
+    def _cancel_idle_logout(self):
+        if self._logout_task is not None:
+            self._logout_task.cancel()
+            self._logout_task = None
+
+    async def _idle_logout(self):
+        await asyncio.sleep(LISTEN_IDLE_LOGOUT)
+        async with self._get_transaction_lock():
+            self._logout_task = None
+            if self.session is None:
+                return
+            try:
+                await self._logout_locked()
+            except Exception as e:  # a task: nobody else would see it
+                logger.warning("MG6250 listen mode: logout failed: %s", e)
+
+    async def _logout_locked(self):
+        """Log out and wait for the panel's answer, so that the next login is
+        not refused as busy."""
+        frame = self.build_close_connection()
+        self.session = self.session_key = None
+        self._log_enabled = False
+        try:
+            reply = await self.core.send_wait(
+                message=frame,
+                reply_expected=lambda m: m.fields.value.command == CMD_LOGIN,
+                retries=1,
+            )
+        except asyncio.TimeoutError:
+            reply = None
+        if reply is None:
+            logger.warning("MG6250 listen mode: no reply to the logout")
+        else:
+            logger.debug("MG6250 listen mode: logged out")
+
     def _register_ack_handler(self):
         registry = self.core.connection.handler_registry
-        registry.remove_by_name(PanelAckHandler.NAME)  # after a re-login
-        registry.append(PanelAckHandler(self))
+        for handler in (PanelAckHandler(self), LiveEventHandler(self)):
+            registry.remove_by_name(handler.name)  # after a re-login
+            registry.append(handler)
+
+    def handle_live_event(self, message):
+        """A live event frame: read the status at once (the zone changes say
+        neither open nor closed), and publish the logged events."""
+        try:
+            records = parse_live_records(message)
+        except (ValueError, ConstructError) as e:
+            logger.warning("MG6250: %s", e)
+            return
+        for record in records:
+            if record.number == LIVE_ZONE_CHANGE:
+                logger.debug("MG6250: live change of zone %d", record.minor)
+            else:
+                self._publish_live_log_event(record)
+        self._change_counter = None  # read zone and partition status again
+        self._status_due = True
+        if self._refresh_handle is None:
+            self._refresh_handle = asyncio.get_running_loop().call_later(
+                LIVE_DEBOUNCE, self._refresh_after_live_event
+            )
+
+    def _refresh_after_live_event(self):
+        self._refresh_handle = None
+        self.core.request_status_refresh()
+
+    def _publish_live_log_event(self, record: Container):
+        """Publish a logged event as it is sent, unless the log reader has it
+        or one before it is missing: then the next log read publishes them."""
+        if self._log_last is not None:
+            if record.number <= self._log_last:
+                return
+            if record.number != self._log_last + 1:
+                logger.debug(
+                    "MG6250: live event %d after %d, reading the log",
+                    record.number,
+                    self._log_last,
+                )
+                return
+            self._log_last = record.number
+        self.core.handle_event_message(self._log_event_message(record))
 
     def _save_session(self):
         """Keep the session in cfg.MG6250_SESSION_FILE (owner-only)."""
@@ -988,8 +1168,9 @@ class Panel(PanelBase):
             logger.warning("MG6250: cannot read the session from %s: %s", path, e)
             return None
 
-    async def _resume_session(self) -> bool:
-        """Use the saved session if the panel still answers it."""
+    async def _resume_session(self, *, locked: bool = False) -> bool:
+        """Use the saved session if the panel still answers it; `locked` when
+        the caller holds the transaction lock."""
         saved = self._load_session()
         if saved is None:
             return False
@@ -997,7 +1178,11 @@ class Panel(PanelBase):
         self._register_ack_handler()
         resumed = False
         try:
-            records = await self.read_records([(OBJ_SYSTEM, 1, SYSTEM_FIELDS)])
+            request = [(OBJ_SYSTEM, 1, SYSTEM_FIELDS)]
+            if locked:
+                records = await self._read_records_locked(request)
+            else:
+                records = await self.read_records(request)
             if (OBJ_SYSTEM, 1) not in records:
                 logger.warning("MG6250: could not verify the saved session")
                 return False
@@ -1009,6 +1194,7 @@ class Panel(PanelBase):
             if not resumed:
                 self.session = self.session_key = None
         self._log_enabled = True
+        self._on_demand = True
         logger.info(
             "MG6250: resumed the previous session (selector 0x%02x mode 0x%02x)",
             saved.selector,
@@ -1146,7 +1332,44 @@ class Panel(PanelBase):
         As BabyWare does: poll the change counter (object 0x1c) every loop and
         read zone status (object 0x1e) and partition status (object 0x25)
         again only when it changes; it changes on arming and on an alarm too.
+
+        In listen mode, without a session, the last status is returned until a
+        live event, a command or MG6250_RESYNC_INTERVAL calls for a read.
         """
+        if self._listen_mode():
+            cached = self._cached_status()
+            if cached is not None:
+                return cached
+            self._status_due = False  # a live event from now on asks again
+            try:
+                status = await self._read_status()
+            except BaseException:
+                self._status_due = True  # try again at the next loop
+                raise
+            self._last_status = (copy.deepcopy(status), time.monotonic())
+            self._next_resync = time.monotonic() + cfg.MG6250_RESYNC_INTERVAL
+            return status
+        return await self._read_status()
+
+    def _cached_status(self) -> typing.Optional[Container]:
+        """Listen mode: the last status when no read is called for, with the
+        panel clock moved on by the time since it was read."""
+        if (
+            self.session is not None
+            or self._last_status is None
+            or self._status_due
+            or self._change_counter is None  # after a command
+            or time.monotonic() >= self._next_resync
+        ):
+            return None
+        status, read_at = self._last_status
+        status = copy.deepcopy(status)
+        date = status.system.date
+        if date.time is not None:
+            date.time += datetime.timedelta(seconds=time.monotonic() - read_at)
+        return status
+
+    async def _read_status(self) -> Container:
         objects = await self.read_records(
             [(OBJ_SYSTEM, 1, SYSTEM_FIELDS), (OBJ_CLOCK, 1, CLOCK_FIELDS)]
         )
@@ -1384,7 +1607,7 @@ class Panel(PanelBase):
         """One write inside a programming session, as BabyWare; False if the
         session or the write is refused. A lost reply raises, once the session
         is ended."""
-        async with self._get_transaction_lock():
+        async with self._locked():
             return await self._write_locked(record, what)
 
     async def _write_locked(self, record: bytes, what: str) -> bool:
@@ -1450,7 +1673,7 @@ class Panel(PanelBase):
     async def set_zone_definition(self, zone: int, definition: int) -> bool:
         """Write the definition of a zone, as BabyWare: the whole field 0,
         read again first so that nothing else in it changes."""
-        async with self._get_transaction_lock():
+        async with self._locked():
             try:
                 records = await self._read_records_locked(
                     [(OBJ_ZONE, zone, (FIELD_SERIAL,))]

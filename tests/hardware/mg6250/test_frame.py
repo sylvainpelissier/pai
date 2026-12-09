@@ -56,6 +56,7 @@ from paradox.hardware.mg6250.panel import (
     ZONE_IN_ALARM,
     ZONE_STATUS_FIELD,
     Frame,
+    LiveEventHandler,
     LogEvent,
     LoginResponse,
     Panel,
@@ -164,6 +165,10 @@ LOGIN_REPLY = bytes.fromhex(
 )
 
 
+def handler_names(core):
+    return [h.name for h in core.connection.handler_registry._handlers]
+
+
 async def test_login_registers_panel_ack_handler_once():
     core = AsyncMock()
     core.connection = MagicMock()
@@ -172,7 +177,7 @@ async def test_login_registers_panel_ack_handler_once():
     for _ in range(2):
         core.send_wait.side_effect = [None, None, Frame.parse(LOGIN_REPLY)]
         assert await panel.initialize_communication("admin") is True
-    assert len(core.connection.handler_registry) == 1
+    assert handler_names(core) == [PanelAckHandler.NAME, LiveEventHandler.NAME]
 
 
 @pytest.mark.parametrize("status", [0x05, 0x85])
@@ -270,7 +275,8 @@ async def test_busy_login_resumes_saved_session(monkeypatch, tmp_path):
     panel.read_records = AsyncMock(return_value={(OBJ_SYSTEM, 1): {1: b"\x05"}})
     assert await panel.initialize_communication("admin") is True
     assert (panel.session.selector, panel.session.mode) == (0x08, 0x26)
-    assert len(core.connection.handler_registry) == 1  # panel acks handled
+    # panel acks and live events handled
+    assert handler_names(core) == [PanelAckHandler.NAME, LiveEventHandler.NAME]
 
 
 @pytest.mark.parametrize(

@@ -128,6 +128,12 @@ class Config:
             None,
             [str, type(None)],
         ),  # File to keep the MG6250 session key in; when the panel says "busy" (previous session still open), PAI resumes that session instead of waiting for a power cycle. E.g. '/etc/pai/mg6250-session.json'
+        "MG6250_LISTEN_MODE": False,  # MG6250: follow the panel's live events ([2008] option 6) and log in only to read the status when one arrives, for commands and every MG6250_RESYNC_INTERVAL, instead of keeping a session open
+        "MG6250_RESYNC_INTERVAL": (
+            15 * 60,
+            int,
+            (10, 0xFFFFFFFF),
+        ),  # MG6250 listen mode: seconds between status reads when no live event arrives
         "PUSH_UPDATE_WITHOUT_CHANGE": False,  # Always notify interfaces of all changes
         # MQTT
         "MQTT_ENABLE": False,  # Enable MQTT Interface

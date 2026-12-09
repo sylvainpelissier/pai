@@ -416,6 +416,10 @@ LOG_INITIAL_RETRY = 60
 LIVE_RECORD_LEN = 37
 LIVE_ZONE_CHANGE = 0xFFFFFFFF
 LIVE_DEBOUNCE = 0.5  # s: one status read for a burst of live events
+# Logged by every login and logout, ours included: they ask for no status read,
+# or each read would log in again and cause the next one.
+EVENT_SPECIAL = 54
+SESSION_EVENTS = (2, 3)  # software log on, software log out
 # Listen mode: log out once no request was sent for this long (s).
 LISTEN_IDLE_LOGOUT = 3
 LogEvent = Struct(
@@ -1076,17 +1080,25 @@ class Panel(PanelBase):
 
     def handle_live_event(self, message):
         """A live event frame: read the status at once (the zone changes say
-        neither open nor closed), and publish the logged events."""
+        neither open nor closed), and publish the logged events. A login or
+        logout alone asks for no read."""
         try:
             records = parse_live_records(message)
         except (ValueError, ConstructError) as e:
             logger.warning("MG6250: %s", e)
             return
+        read = False
         for record in records:
             if record.number == LIVE_ZONE_CHANGE:
                 logger.debug("MG6250: live change of zone %d", record.minor)
+                read = True
             else:
                 self._publish_live_log_event(record)
+                read = read or not (
+                    record.major == EVENT_SPECIAL and record.minor in SESSION_EVENTS
+                )
+        if not read:
+            return
         self._change_counter = None  # read zone and partition status again
         self._status_due = True
         if self._refresh_handle is None:

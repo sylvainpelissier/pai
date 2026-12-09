@@ -41,6 +41,14 @@ LIVE_BATCH = bytes.fromhex(
     "000100fbff0100000000000000000000000000000000e8c50000011f29030114"
     "1a0c081420000100fbff0100000000000000000000000000000000677c"
 )
+# mg6250-push-2026-12-09-2129.log: event 54/2 "Software log on", sent when PAI
+# logged in (label garbled).
+LIVE_LOG_ON = bytes.fromhex(
+    "de21002e00000003c60000011f360201141a0c09151e000100fbff01d0e4ae5b"
+    "d0d80b3c1745cae12d28fbc7f178"
+)
+
+
 @pytest.fixture
 def listen(monkeypatch):
     monkeypatch.setattr(cfg, "MG6250_LISTEN_MODE", True)
@@ -316,3 +324,32 @@ async def test_lost_logout_reply_still_ends_the_session(listen):
     core.send_wait.side_effect = asyncio.TimeoutError()
     await asyncio.sleep(0.05)
     assert panel.session is None
+
+
+async def test_login_and_logout_events_ask_for_no_status_read(monkeypatch):
+    """Each login is logged and pushed: reading the status for it would log in
+    again, and so on (seen on the panel: a login every 7 s)."""
+    monkeypatch.setattr(mg6250, "LIVE_DEBOUNCE", 0.01)
+    panel, core = live_panel()
+    panel._change_counter = 7
+    panel._log_last = 0xC602
+    panel.handle_live_event(Frame.parse(LIVE_LOG_ON))
+    core.handle_event_message.assert_called_once()  # still published
+    assert panel._log_last == 0xC603
+    assert not panel._status_due and panel._change_counter == 7
+    await asyncio.sleep(0.05)
+    core.request_status_refresh.assert_not_called()
+
+
+async def test_logout_event_asks_for_no_status_read(monkeypatch):
+    monkeypatch.setattr(mg6250, "LIVE_DEBOUNCE", 0.01)
+    record = bytearray(LIVE_LOG_ON[7:-2])
+    record[0:4] = (0xC604).to_bytes(4, "little")
+    record[7] = 3  # software log out
+    panel, core = live_panel()
+    panel._log_last = 0xC603
+    panel.handle_live_event(Frame.parse(build_frame(0x21, record[0], bytes(record[1:]))))
+    core.handle_event_message.assert_called_once()
+    assert not panel._status_due
+    await asyncio.sleep(0.05)
+    core.request_status_refresh.assert_not_called()

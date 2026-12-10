@@ -1451,9 +1451,10 @@ class Panel(PanelBase):
         `force`), with the panel clock moved on by the time since it was read."""
         if self._last_status is None:
             return None
+        # Not read just because a session is open: a read every loop would
+        # keep restarting the idle logout, and the session would never close.
         if not force and (
-            self.session is not None
-            or self._status_due
+            self._status_due
             or self._change_counter is None  # after a command
             or time.monotonic() >= self._next_resync
         ):

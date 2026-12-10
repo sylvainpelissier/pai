@@ -204,11 +204,34 @@ async def test_live_event_command_and_resync_read_again(listen):
     assert panel._read_status.await_count == 4
 
 
-async def test_open_session_reads_the_status(listen):
+async def test_open_session_alone_does_not_read_the_status(listen):
+    """Reading at each loop while the session is open restarted the idle logout
+    every KEEP_ALIVE_INTERVAL: the session never closed (seen 2026-12-10)."""
     panel = status_panel([a_status(), a_status(6)])
     await panel.request_status(0)
-    panel.session = Container(selector=1, mode=2)  # e.g. just after a command
-    assert (await panel.request_status(0)).system.date.time.minute == 6
+    panel.session = Container(selector=1, mode=2)
+    assert (await panel.request_status(0)).system.date.time.minute == 5
+    assert panel._read_status.await_count == 1
+
+
+async def test_status_loop_lets_the_session_close(listen, monkeypatch):
+    monkeypatch.setattr(mg6250, "LISTEN_IDLE_LOGOUT", 0.05)
+    panel, core = on_demand_panel()
+    panel._change_counter = 1
+    panel._read_status = AsyncMock(return_value=a_status())
+
+    async def read():  # a real read goes through the transaction lock
+        await panel.transact(SERVICE_OBJECTS, b"")
+        return a_status()
+
+    panel._read_status.side_effect = read
+    await panel.request_status(0)
+    assert panel.session is not None
+    for _ in range(5):  # loop ticks shorter than the idle logout
+        await panel.request_status(0)
+        await asyncio.sleep(0.02)
+    assert panel._read_status.await_count == 1
+    assert panel.session is None
 
 
 async def test_failed_read_is_tried_again_at_the_next_loop(listen):

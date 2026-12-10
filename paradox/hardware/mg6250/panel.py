@@ -420,8 +420,17 @@ LIVE_DEBOUNCE = 0.5  # s: one status read for a burst of live events
 # or each read would log in again and cause the next one.
 EVENT_SPECIAL = 54
 SESSION_EVENTS = (2, 3)  # software log on, software log out
-# Listen mode: log out once no request was sent for this long (s).
-LISTEN_IDLE_LOGOUT = 3
+# Listen mode: log out once no request was sent for this long (s), so that a
+# burst of live events and the reads they ask for share one session.
+LISTEN_IDLE_LOGOUT = 30
+# Listen mode: no login for this long after a logout (s). On 2026-12-10 a login
+# 4 s after a logout was refused as busy, and so was every login for minutes
+# after; logins 27 s or more after a logout were accepted.
+LISTEN_RELOGIN_GAP = 30
+# Listen mode: after a refused login, wait before the next one (s), doubling up
+# to the maximum; the status stays the last one read meanwhile.
+LISTEN_BUSY_BACKOFF = 30
+LISTEN_BUSY_BACKOFF_MAX = 600
 LogEvent = Struct(
     "number" / Int32ul,
     "_unknown0" / Bytes(1),
@@ -723,6 +732,9 @@ class Panel(PanelBase):
         self._status_due = False  # a live event asked for a status read
         self._next_resync = 0.0  # time.monotonic() of the next periodic read
         self._refresh_handle = None  # debounce of the live event refresh
+        self._relogin_at = 0.0  # time.monotonic() after which a login may follow a logout
+        self._busy_until = 0.0  # time.monotonic() of the next login after a refusal
+        self._busy_count = 0  # refused logins in a row
 
     def build_data_frame(self, payload: bytes) -> bytes:
         """A 0x24 frame tagged with the session id the login reply assigned."""
@@ -1025,10 +1037,42 @@ class Panel(PanelBase):
         self._log_enabled = False
 
     async def _login_on_demand(self):
-        """Listen mode: log in for a request; the caller holds the lock."""
+        """Listen mode: log in for a request; the caller holds the lock.
+
+        Waits for the end of LISTEN_RELOGIN_GAP after a logout; after a refused
+        login, fails at once until the back-off ends, so that PAI does not keep
+        the panel busy by asking again and again."""
+        wait = self._busy_until - time.monotonic()
+        if wait > 0:
+            raise StatusRequestException(
+                f"MG6250: panel busy, next login in {wait:.0f} s"
+            )
+        wait = self._relogin_at - time.monotonic()
+        if wait > 0:
+            logger.debug("MG6250 listen mode: login in %.1f s (after logout)", wait)
+            await asyncio.sleep(wait)
         logger.debug("MG6250 listen mode: logging in")
         if not await self._login(cfg.PASSWORD, locked=True):
+            delay = min(
+                LISTEN_BUSY_BACKOFF * 2**self._busy_count, LISTEN_BUSY_BACKOFF_MAX
+            )
+            self._busy_count += 1
+            self._busy_until = time.monotonic() + delay
+            logger.warning(
+                "MG6250 listen mode: login refused (%d in a row), next try in %d s",
+                self._busy_count,
+                delay,
+            )
             raise StatusRequestException("MG6250: login refused (panel busy?)")
+        self._busy_count = 0
+        self._busy_until = 0.0
+
+    def _login_blocked(self) -> bool:
+        """Listen mode: no session and no login allowed yet."""
+        now = time.monotonic()
+        return self.session is None and (
+            now < self._busy_until or now < self._relogin_at
+        )
 
     def _schedule_idle_logout(self):
         """Listen mode: log out once no request was sent for a while."""
@@ -1056,21 +1100,36 @@ class Panel(PanelBase):
     async def _logout_locked(self):
         """Log out and wait for the panel's answer, so that the next login is
         not refused as busy."""
+        session = bytes([self.session.selector, self.session.mode])
         frame = self.build_close_connection()
         self.session = self.session_key = None
         self._log_enabled = False
         try:
             reply = await self.core.send_wait(
                 message=frame,
-                reply_expected=lambda m: m.fields.value.command == CMD_LOGIN,
+                reply_expected=lambda m: m.fields.value.command == CMD_LOGIN
+                and m.fields.value.session_id == SESSION_LOGOUT,
                 retries=1,
             )
         except asyncio.TimeoutError:
             reply = None
+        finally:
+            self._relogin_at = time.monotonic() + LISTEN_RELOGIN_GAP
         if reply is None:
             logger.warning("MG6250 listen mode: no reply to the logout")
+            return
+        # 00 | selector | mode (captures/refresh-disconnect)
+        payload = bytes(reply.fields.value.payload)
+        if payload[:1] == b"\x00" and payload[1:3] == session:
+            logger.info("MG6250 listen mode: logged out (session %s)", session.hex())
+            self._remove_session()  # closed: nothing left to resume
         else:
-            logger.debug("MG6250 listen mode: logged out")
+            # Kept in the session file: the busy login may resume it.
+            logger.warning(
+                "MG6250 listen mode: logout of session %s answered %s",
+                session.hex(),
+                payload.hex(),
+            )
 
     def _register_ack_handler(self):
         registry = self.core.connection.handler_registry
@@ -1154,6 +1213,19 @@ class Panel(PanelBase):
                     os.remove(temporary)
                 except OSError as e:
                     logger.warning("MG6250: cannot remove %s: %s", temporary, e)
+
+    @staticmethod
+    def _remove_session():
+        """Forget the saved session once the panel confirmed its logout."""
+        path = cfg.MG6250_SESSION_FILE
+        if not path:
+            return
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning("MG6250: cannot remove %s: %s", path, e)
 
     @staticmethod
     def _load_session() -> typing.Optional[Container]:
@@ -1346,29 +1418,41 @@ class Panel(PanelBase):
         again only when it changes; it changes on arming and on an alarm too.
 
         In listen mode, without a session, the last status is returned until a
-        live event, a command or MG6250_RESYNC_INTERVAL calls for a read.
+        live event, a command or MG6250_RESYNC_INTERVAL calls for a read, and
+        while no login is allowed (just after a logout, or the panel refused
+        one): the read is done once the login is allowed, and a busy panel does
+        not count as lost communication.
         """
         if self._listen_mode():
             cached = self._cached_status()
             if cached is not None:
                 return cached
+            if self._login_blocked() and self._last_status is not None:
+                return self._cached_status(force=True)  # the read stays due
             self._status_due = False  # a live event from now on asks again
             try:
                 status = await self._read_status()
-            except BaseException:
+            except BaseException as e:
                 self._status_due = True  # try again at the next loop
+                if (
+                    isinstance(e, StatusRequestException)
+                    and self._login_blocked()
+                    and self._last_status is not None
+                ):
+                    return self._cached_status(force=True)  # login refused
                 raise
             self._last_status = (copy.deepcopy(status), time.monotonic())
             self._next_resync = time.monotonic() + cfg.MG6250_RESYNC_INTERVAL
             return status
         return await self._read_status()
 
-    def _cached_status(self) -> typing.Optional[Container]:
-        """Listen mode: the last status when no read is called for, with the
-        panel clock moved on by the time since it was read."""
-        if (
+    def _cached_status(self, force: bool = False) -> typing.Optional[Container]:
+        """Listen mode: the last status when no read is called for (or
+        `force`), with the panel clock moved on by the time since it was read."""
+        if self._last_status is None:
+            return None
+        if not force and (
             self.session is not None
-            or self._last_status is None
             or self._status_due
             or self._change_counter is None  # after a command
             or time.monotonic() >= self._next_resync

@@ -55,6 +55,7 @@ def listen(monkeypatch):
     monkeypatch.setattr(cfg, "MG6250_RESYNC_INTERVAL", 900)
     monkeypatch.setattr(mg6250, "LIVE_DEBOUNCE", 0.01)
     monkeypatch.setattr(mg6250, "LISTEN_IDLE_LOGOUT", 0.01)
+    monkeypatch.setattr(mg6250, "LISTEN_RELOGIN_GAP", 0)
 
 
 def live_panel():
@@ -353,3 +354,138 @@ async def test_logout_event_asks_for_no_status_read(monkeypatch):
     assert not panel._status_due
     await asyncio.sleep(0.05)
     core.request_status_refresh.assert_not_called()
+
+
+# -- listen mode: logout reply, gap after a logout, busy back-off --------------
+
+# captures/refresh-disconnect: the panel's answer to a logout, for session b4 62
+LOGOUT_REPLY = build_frame(CMD_LOGIN, SESSION_LOGOUT, bytes([0x00, 0xB4, 0x62]))
+
+
+def logout_answered(core, reply):
+    async def send_wait(**kwargs):
+        if kwargs["message"][1] == CMD_LOGIN:
+            return Frame.parse(reply) if reply is not None else None
+        return Frame.parse(SET_TIME_REPLY)
+
+    core.send_wait.side_effect = send_wait
+
+
+async def test_confirmed_logout_removes_the_saved_session(listen, monkeypatch, tmp_path):
+    path = tmp_path / "session.json"
+    path.write_text("{}")
+    monkeypatch.setattr(cfg, "MG6250_SESSION_FILE", str(path))
+    panel, core = on_demand_panel()
+    logout_answered(core, LOGOUT_REPLY)
+    await panel.transact(SERVICE_OBJECTS, b"")
+    await asyncio.sleep(0.05)
+    assert panel.session is None
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        build_frame(CMD_LOGIN, SESSION_LOGOUT, bytes([0x05, 0xB4, 0x62])),  # refused
+        build_frame(CMD_LOGIN, SESSION_LOGOUT, bytes([0x00, 0x91, 0x69])),  # other session
+        None,  # no reply
+    ],
+)
+async def test_unconfirmed_logout_keeps_the_saved_session(
+    listen, monkeypatch, tmp_path, reply
+):
+    path = tmp_path / "session.json"
+    path.write_text("{}")
+    monkeypatch.setattr(cfg, "MG6250_SESSION_FILE", str(path))
+    panel, core = on_demand_panel()
+    logout_answered(core, reply)
+    await panel.transact(SERVICE_OBJECTS, b"")
+    await asyncio.sleep(0.05)
+    assert panel.session is None
+    assert path.exists()
+
+
+async def test_logout_waits_for_the_logout_reply_only(listen):
+    panel, core = on_demand_panel()
+    await panel.transact(SERVICE_OBJECTS, b"")
+    await asyncio.sleep(0.05)
+    expected = core.send_wait.call_args.kwargs["reply_expected"]
+    assert expected(Frame.parse(LOGOUT_REPLY))
+    assert not expected(Frame.parse(build_frame(CMD_LOGIN, 2, b"\x05")))  # a login reply
+
+
+async def test_login_after_a_logout_waits_for_the_gap(listen, monkeypatch):
+    monkeypatch.setattr(mg6250, "LISTEN_RELOGIN_GAP", 0.1)
+    panel, core = on_demand_panel()
+    await panel.transact(SERVICE_OBJECTS, b"")
+    await asyncio.sleep(0.03)  # logged out
+    assert panel.session is None
+    logged_out = mg6250.time.monotonic()
+    await panel.transact(SERVICE_OBJECTS, b"")
+    assert panel._login.await_count == 2
+    assert mg6250.time.monotonic() - logged_out >= 0.05
+
+
+async def test_refused_login_backs_off(listen):
+    panel, core = on_demand_panel(login_ok=False)
+    with pytest.raises(StatusRequestException, match="login refused"):
+        await panel.transact(SERVICE_OBJECTS, b"")
+    first = panel._busy_until - mg6250.time.monotonic()
+    assert 29 < first <= 30
+    with pytest.raises(StatusRequestException, match="panel busy, next login"):
+        await panel.transact(SERVICE_OBJECTS, b"")
+    panel._login.assert_awaited_once()  # not asked again during the back-off
+
+    panel._busy_until = 0  # back-off over, refused again: twice as long
+    with pytest.raises(StatusRequestException, match="login refused"):
+        await panel.transact(SERVICE_OBJECTS, b"")
+    assert 59 < panel._busy_until - mg6250.time.monotonic() <= 60
+
+
+async def test_busy_back_off_is_capped_and_reset_by_a_login(listen):
+    panel, core = on_demand_panel(login_ok=False)
+    panel._busy_count = 10
+    with pytest.raises(StatusRequestException):
+        await panel.transact(SERVICE_OBJECTS, b"")
+    assert panel._busy_until - mg6250.time.monotonic() <= mg6250.LISTEN_BUSY_BACKOFF_MAX
+
+    panel, core = on_demand_panel()
+    panel._busy_count = 3
+    await panel.transact(SERVICE_OBJECTS, b"")
+    assert panel._busy_count == 0 and panel._busy_until == 0
+
+
+async def test_refused_login_returns_the_cached_status(listen):
+    panel = status_panel(
+        [a_status(), StatusRequestException("MG6250: login refused (panel busy?)")]
+    )
+    await panel.request_status(0)
+    panel._status_due = True  # a live event
+
+    async def refused():
+        panel._busy_until = mg6250.time.monotonic() + 30  # as _login_on_demand
+        raise StatusRequestException("MG6250: login refused (panel busy?)")
+
+    panel._read_status.side_effect = refused
+    status = await panel.request_status(0)  # does not count as lost communication
+    assert status.system.date.time.minute == 5
+    assert panel._status_due  # read once the panel lets PAI in
+
+
+async def test_no_login_tried_while_blocked(listen):
+    panel = status_panel([a_status(), a_status(6)])
+    await panel.request_status(0)
+    panel._status_due = True
+    panel._relogin_at = mg6250.time.monotonic() + 30  # just logged out
+    assert (await panel.request_status(0)).system.date.time.minute == 5
+    assert panel._read_status.await_count == 1
+    assert panel._status_due
+    panel._relogin_at = 0
+    assert (await panel.request_status(0)).system.date.time.minute == 6
+
+
+async def test_refused_login_without_a_status_yet_is_an_error(listen):
+    panel = status_panel([StatusRequestException("MG6250: login refused (panel busy?)")])
+    panel._busy_until = mg6250.time.monotonic() + 30
+    with pytest.raises(StatusRequestException):
+        await panel.request_status(0)
